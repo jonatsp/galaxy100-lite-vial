@@ -128,10 +128,12 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           SHA="$(awk '{print $1}' dist/SHA256SUMS.txt)"
           gh release create "${TAG_NAME}" \
+            --repo "${GH_REPO}" \
             dist/epomaker_galaxy100_lite_vial.bin \
             dist/SHA256SUMS.txt \
             --title "Galaxy 100 Lite Vial Firmware ${TAG_NAME}" \
