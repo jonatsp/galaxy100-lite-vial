@@ -1,0 +1,5 @@
+[submodule "vial-qmk"]
+	path = vial-qmk
+	url = https://github.com/SRGBmods/VialQMK.git
+	branch = vial
+	ignore = dirty

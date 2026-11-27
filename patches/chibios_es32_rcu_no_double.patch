@@ -1,0 +1,39 @@
+Subject: [PATCH] es32/fs026: use 64-bit integer math instead of double for PLL0 frequency
+
+md_rcu_sys_init() in Eastsoft's FS026 MD library is the sole caller of
+double-precision floating-point arithmetic in the Epomaker Galaxy 100 Lite
+Vial firmware. On Cortex-M0 (no FPU), that single expression drags in ~5.6 KB
+of software IEEE-754 helpers (__aeabi_dadd, __aeabi_dsub, __aeabi_dmul,
+__aeabi_ddiv, and conversion/compare routines).
+
+Computing ((PLL0_Ref_Frequency * ((fn << 19) + fk)) >> (fm + 22)) in uint64_t
+produces the exact same integer Hz result (max intermediate < 2^56, well
+within uint64_t) while eliminating all software double routines from Flash.
+
+SPDX-License-Identifier: Apache-2.0
+
+---
+diff --git a/os/common/ext/CMSIS/ES32/FS026/md/md_rcu.c b/os/common/ext/CMSIS/ES32/FS026/md/md_rcu.c
+--- a/os/common/ext/CMSIS/ES32/FS026/md/md_rcu.c
++++ b/os/common/ext/CMSIS/ES32/FS026/md/md_rcu.c
+@@ -152,7 +152,6 @@ void md_rcu_sys_init(RCU_TypeDef *rcu, md_rcu_init_typedef *RCU_InitStruct)
+     uint32_t    PLL0_Frequency;
+     uint32_t    PLL0_Ref_Frequency;
+     uint32_t    Current_Frequency;
+-    double      fration;
+ 
+     md_fc_set_read_latency(FC, MD_FC_WAIT_MORE_THAN_72Mhz);
+ 
+@@ -210,8 +209,9 @@ void md_rcu_sys_init(RCU_TypeDef *rcu, md_rcu_init_typedef *RCU_InitStruct)
+     }
+ 
+     PLL0_Ref_Frequency /= (md_rcu_get_pll_prediv(rcu) + 1);
+-    fration = (double)md_rcu_get_pll0_fn(rcu) + ((double)md_rcu_get_pll0_fk(rcu) / (1 << 19));
+-    PLL0_Frequency = (uint32_t)(PLL0_Ref_Frequency * fration / (1 << (md_rcu_get_pll0_fm(rcu) + 3)));
++    PLL0_Frequency = (uint32_t)(((uint64_t)PLL0_Ref_Frequency *
++        (((uint64_t)md_rcu_get_pll0_fn(rcu) << 19) + (uint64_t)md_rcu_get_pll0_fk(rcu))) >>
++        (md_rcu_get_pll0_fm(rcu) + 22));
+ 
+     /*
+     Determine whether it is a PLL that needs to be switched. 
+

@@ -1,0 +1,146 @@
+name: Build Firmware
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Audit Galaxy 100 Lite Vial Firmware
+    runs-on: ubuntu-latest
+    container: ghcr.io/qmk/qmk_cli@sha256:2dc05fc9f32efebd6b05c2b8676ee548358bc7e151e9dbf4dac6b6eed4513b07
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure Git safe directories
+        run: git config --global --add safe.directory '*'
+
+      - name: Setup submodules and build firmware
+        run: |
+          make setup
+          make build
+
+      - name: Audit binary limits and Vial metadata
+        run: |
+          python3 - <<'EOF'
+          import hashlib
+          import os
+          import struct
+          import subprocess
+
+          bin_path = "dist/epomaker_galaxy100_lite_vial.bin"
+          elf_path = "vial-qmk/.build/epomaker_galaxy100_lite_vial.elf"
+
+          data = open(bin_path, "rb").read()
+          size = len(data)
+          sha256 = hashlib.sha256(data).hexdigest()
+
+          # ES32 FS026 Flash safety cap (factory VIA binary is 73,032 B; 88 KB v1 failed to boot)
+          max_flash = 75000
+          assert size <= max_flash, f"Flash size {size} B exceeds safety cap {max_flash} B"
+
+          # Verify Cortex-M0 vector table matches ES32 FS026 layout
+          sp, reset = struct.unpack("<2I", data[:8])
+          assert sp == 0x20000400, f"Unexpected initial SP: {hex(sp)}"
+          assert reset == 0x191, f"Unexpected Reset_Handler: {hex(reset)}"
+
+          # Verify Vial USB auto-detection descriptors & UID
+          assert "vial:f64c2b3c".encode("utf-16le") in data, "Missing Vial serial string"
+          assert bytes([0x86, 0x19, 0x2D, 0xA4, 0xCD, 0xC6, 0x5D, 0xAB]) in data, "Missing Vial UID"
+          assert struct.pack("<HH", 0x36B0, 0x3055) in data, "Missing Epomaker VID/PID"
+
+          # Verify free .heap RAM headroom (>= 1,024 B)
+          objdump = subprocess.check_output(["arm-none-eabi-objdump", "-h", elf_path], text=True)
+          heap_bytes = None
+          for line in objdump.splitlines():
+              parts = line.split()
+              if len(parts) >= 3 and parts[1] == ".heap":
+                  heap_bytes = int(parts[2], 16)
+                  break
+          assert heap_bytes is not None, "Could not locate .heap section in ELF"
+          assert heap_bytes >= 1024, f"Free .heap RAM {heap_bytes} B is below 1,024 B safety floor"
+          ram_used = 16384 - heap_bytes
+
+          with open("dist/SHA256SUMS.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(f"{sha256}  epomaker_galaxy100_lite_vial.bin\n")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as s:
+                  s.write("### Epomaker Galaxy 100 Lite — Vial + SignalRGB Build Summary\n\n")
+                  s.write("| Metric | Value |\n| :--- | :--- |\n")
+                  s.write(f"| **Flash Size** | `{size}` B (`{size / 1000:.2f}` KB) |\n")
+                  s.write(f"| **RAM Usage** | `{ram_used}` / `16384` B (`{heap_bytes}` B free `.heap`) |\n")
+                  s.write(f"| **Vector Table** | `SP={hex(sp)}`, `Reset={hex(reset)}` |\n")
+                  s.write(f"| **SHA-256** | `{sha256}` |\n")
+
+          print(f"Audit passed: Flash={size} B, RAM={ram_used}/16384 B (free .heap={heap_bytes} B)")
+          EOF
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: epomaker-galaxy100-lite-vial
+          path: |
+            dist/epomaker_galaxy100_lite_vial.bin
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: epomaker-galaxy100-lite-vial
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          SHA="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          gh release create "${TAG_NAME}" \
+            dist/epomaker_galaxy100_lite_vial.bin \
+            dist/SHA256SUMS.txt \
+            --title "Galaxy 100 Lite Vial Firmware ${TAG_NAME}" \
+            --notes "$(cat <<EOF
+          Precompiled **Vial + VialRGB + SignalRGB** firmware for the **Epomaker Galaxy 100 Lite** (ES32 FS026).
+
+          ### Checksum
+          \`\`\`text
+          ${SHA}  epomaker_galaxy100_lite_vial.bin
+          \`\`\`
+
+          ### Flashing
+          1. Switch the keyboard to **USB (wired)** mode and unplug the cable.
+          2. Hold **Esc** while plugging the USB cable back in to mount the bootloader drive.
+          3. Copy \`epomaker_galaxy100_lite_vial.bin\` onto the drive; the keyboard will reboot automatically.
+          4. If 2.4 GHz wireless does not work after flashing, switch to 2.4 GHz mode and rebind by pressing **Fn + R** (hold ~3 seconds until \`R\` blinks green to re-pair the dongle).
+
+          ### License
+          Source files are licensed under **GPL-2.0-or-later**. Because the compiled binary links against ChibiOS (**GPL-3.0**) and the ES32 HAL (**Apache-2.0**), this firmware binary is distributed under **GPL-3.0**. Corresponding source is tagged at \`${TAG_NAME}\`.
+          EOF
+          )"
+
