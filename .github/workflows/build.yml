@@ -39,6 +39,7 @@ jobs:
           python3 - <<'EOF'
           import hashlib
           import os
+          import re
           import struct
           import subprocess
 
@@ -58,10 +59,19 @@ jobs:
           assert sp == 0x20000400, f"Unexpected initial SP: {hex(sp)}"
           assert reset == 0x191, f"Unexpected Reset_Handler: {hex(reset)}"
 
-          # Verify Vial USB auto-detection descriptors & UID
+          # Verify Vial USB auto-detection descriptors (const .rodata structs)
           assert "vial:f64c2b3c".encode("utf-16le") in data, "Missing Vial serial string"
-          assert bytes([0x86, 0x19, 0x2D, 0xA4, 0xCD, 0xC6, 0x5D, 0xAB]) in data, "Missing Vial UID"
           assert struct.pack("<HH", 0x36B0, 0x3055) in data, "Missing Epomaker VID/PID"
+
+          # Verify Vial + SignalRGB symbols and guard against float/malloc/stdio regressions
+          # (Note: VIAL_KEYBOARD_UID is a local array in vial.c that GCC -Os -flto may
+          # scalarize into immediate stores rather than a contiguous 8-byte .rodata blob.)
+          nm = subprocess.check_output(["arm-none-eabi-nm", "-S", elf_path], text=True)
+          sym_names = [line.split()[-1] for line in nm.splitlines() if line.split()]
+          for required in ("keyboard_definition", "vial_unlocked", "tap_dance_actions", "key_combos", "packet"):
+              assert any(s == required or s.startswith(required + ".") for s in sym_names), f"Missing ELF symbol: {required}"
+          forbidden = [s for s in sym_names if re.match(r"^(__aeabi_d|__aeabi_f|malloc$|_malloc_r$|_sbrk_r$|__sf$|_impure_data$)", s)]
+          assert not forbidden, f"Unexpected float/malloc/stdio symbols linked: {forbidden}"
 
           # Verify free .heap RAM headroom (>= 1,024 B)
           objdump = subprocess.check_output(["arm-none-eabi-objdump", "-h", elf_path], text=True)
